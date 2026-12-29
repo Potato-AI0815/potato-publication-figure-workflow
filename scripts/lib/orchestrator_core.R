@@ -38,10 +38,20 @@ MISSION_STATUS_VOCAB <- c("DRAFT", "LOCKED", "CHANGED")
 SPINE_ALIGNMENT_VOCAB <- c("CONFIRMED", "REVISED", "REJECTED")
 
 ## 伪重复统计单元（与 potato-figure-audit scientific core 对齐）
+## 扩展中英文精确词表（像素/视野/细胞/核/ROI 及其英文形式）。
+## 匹配为整词精确相等（%in%），不做子串匹配 —— "细胞系"/"cell line"/"field of
+## study" 等合法单元不得被误杀。
 PSEUDO_UNITS <- c("cell", "cells", "roi", "rois", "field", "fields", "view",
-                  "views", "image", "images", "section", "sections")
+                  "views", "image", "images", "section", "sections",
+                  "pixel", "pixels", "nucleus", "nuclei",
+                  "像素", "视野", "視野", "细胞", "細胞", "核", "细胞核", "細胞核", "感兴趣区")
 
 ## ---------- 最小 flat-YAML 读取（两级: key: value / 父键 + 缩进子键）----------
+## 加固（fail-closed）:
+##   - 重复 key（顶层、或同一父键下、或标量/父键角色冲突）不再静默覆盖 —— 直接
+##     stop()，调用方 tryCatch 后判为 PARSE_FAIL；
+##   - 无法解析为 key: value 的内容行（如无名项 "25"、YAML 列表 "- 25"）同样
+##     stop() —— 缺名不得无声丢弃。
 read_flat_yaml <- function(path) {
   lines <- readLines(path, warn = FALSE, encoding = "UTF-8")
   out <- list()
@@ -53,17 +63,36 @@ read_flat_yaml <- function(path) {
     tl <- trimws(ln)
     m <- regexec("^([A-Za-z0-9_.-]+):\\s*(.*)$", tl)
     parts <- regmatches(tl, m)[[1]]
-    if (length(parts) < 3) next
+    if (length(parts) < 3) {
+      stop(sprintf("%s: unparseable line (expected 'key: value'): %s",
+                   basename(path), tl))
+    }
     key <- parts[2]
     value <- trimws(parts[3])
     value <- gsub('^"(.*)"$', "\\1", value)
     value <- gsub("^'(.*)'$", "\\1", value)
     if (indented && !is.null(parent)) {
       if (is.null(out[[parent]])) out[[parent]] <- list()
+      if (!is.list(out[[parent]])) {
+        stop(sprintf("%s: key '%s' defined both as scalar and as parent",
+                     basename(path), parent))
+      }
+      if (!is.null(out[[parent]][[key]])) {
+        stop(sprintf("%s: duplicate key '%s' under parent '%s' (silent override forbidden)",
+                     basename(path), key, parent))
+      }
       out[[parent]][[key]] <- value
     } else if (!nzchar(value)) {
+      if (!is.null(out[[key]])) {
+        stop(sprintf("%s: duplicate key '%s' (silent override forbidden)",
+                     basename(path), key))
+      }
       parent <- key
     } else {
+      if (!is.null(out[[key]])) {
+        stop(sprintf("%s: duplicate key '%s' (silent override forbidden)",
+                     basename(path), key))
+      }
       out[[key]] <- value
       parent <- NULL
     }
@@ -127,7 +156,14 @@ validate_artifact <- function(path, kind) {
     }
   } else {
     data <- tryCatch(read_flat_yaml(path), error = function(e) e)
-    if (inherits(data, "error") || !is.list(data) || !length(data)) {
+    if (inherits(data, "error")) {
+      ## 保留解析器给出的具体原因（duplicate key / unparseable line），
+      ## 不得只报通用消息而后静默。
+      return(list(status = "PARSE_FAIL",
+                  detail = sprintf("%s could not be parsed as YAML: %s",
+                                   kind, conditionMessage(data)), data = NULL))
+    }
+    if (!is.list(data) || !length(data)) {
       return(list(status = "PARSE_FAIL",
                   detail = sprintf("%s could not be parsed as YAML", kind), data = NULL))
     }
@@ -256,6 +292,61 @@ schema_check <- function(data, kind) {
   NULL
 }
 
+## ---------- 推断护栏 helpers ----------
+## n_by_group 逐项具名有限正整数验证：拒绝 1.25 / Inf / NaN / 0 / 负数 / 非数值 /
+## 缺名 / 重名 / 空列表 / 非列表。返回 NULL（合法）或错误原因字符串。
+validate_n_by_group <- function(nbg) {
+  if (is.null(nbg) || !is.list(nbg) || !length(nbg)) {
+    return(paste0("inferential contract must declare n_by_group as a non-empty ",
+                  "named list of positive integers (one per group)"))
+  }
+  nms <- names(nbg)
+  if (is.null(nms) || anyNA(nms) || any(!nzchar(trimws(nms)))) {
+    return("n_by_group entries must be named (missing group name)")
+  }
+  nms <- trimws(nms)
+  if (any(duplicated(nms))) {
+    return(sprintf("n_by_group duplicate group name(s): %s",
+                   paste(unique(nms[duplicated(nms)]), collapse = ", ")))
+  }
+  problems <- vapply(seq_along(nbg), function(i) {
+    if (!is.atomic(nbg[[i]]) || length(nbg[[i]]) != 1L)
+      return(sprintf("%s requires one sample count", nms[i]))
+    raw <- as.character(nbg[[i]])
+    nv <- suppressWarnings(as.numeric(raw))
+    if (is.na(nv)) return(sprintf("%s='%s' (not numeric)", nms[i], raw))
+    if (!is.finite(nv)) return(sprintf("%s='%s' (not finite)", nms[i], raw))
+    if (nv < 1) return(sprintf("%s=%s (must be >= 1)", nms[i], raw))
+    if (nv != floor(nv)) return(sprintf("%s=%s (must be a positive integer)", nms[i], raw))
+    ""
+  }, character(1))
+  problems <- problems[nzchar(problems)]
+  if (length(problems)) {
+    return(sprintf("n_by_group must be named finite positive integers; invalid: %s",
+                   paste(problems, collapse = "; ")))
+  }
+  NULL
+}
+
+## 检验名称中的成对/非配对显式信号：TRUE=成对, FALSE=非配对,
+## NA=无明确标记或标记同时出现（不自动判定）。
+## 词边界匹配："unpaired t-test" 不会误触发 paired（\\b 在 un|paired 之间不成立），
+## 中文用 (?<!非)(?<!未)配对 排除"非配对/未配对"。仅显式标记参与比对，
+## 非标准模型名（log-rank / Cox / 自定义名）无标记 → 不受约束。
+test_pairing_signal <- function(test) {
+  t <- tolower(trimws(as.character(test %||% "")))
+  if (!nzchar(t)) return(NA)
+  is_unpaired <- grepl("\\bunpaired\\b", t, perl = TRUE) ||
+    grepl("rank[ -]?sum|mann[ -]?whitney|welch|independent[ -]samples", t) ||
+    grepl("非配对|未配对|独立样本", t, perl = TRUE)
+  is_paired <- grepl("\\bpaired\\b", t, perl = TRUE) ||
+    grepl("signed[ -]?rank", t) ||
+    grepl("(?<!非)(?<!未)配对", t, perl = TRUE)
+  if (is_unpaired && !is_paired) return(FALSE)
+  if (is_paired && !is_unpaired) return(TRUE)
+  NA
+}
+
 semantic_check <- function(data, kind) {
   if (kind == "figure_mission") {
     ## 状态机: 只有 LOCKED mission 才能进入最终门控; DRAFT/CHANGED 一律阻断
@@ -293,22 +384,21 @@ semantic_check <- function(data, kind) {
     if (!paired %in% c("true", "false")) {
       return(sprintf("paired must be true/false, got '%s'", data$paired))
     }
+    ## paired ↔ test 显式矛盾（仅当检验名称含明确配对标记时比对）
+    sig <- test_pairing_signal(data$test)
+    if (!is.na(sig) && !identical(sig, identical(paired, "true"))) {
+      return(sprintf("paired=%s contradicts test '%s' (test name explicitly indicates %s)",
+                     data$paired, data$test, if (sig) "a paired" else "an unpaired"))
+    }
     dvi <- tolower(trimws(as.character(data$descriptive_vs_inferential)))
     if (!dvi %in% c("descriptive", "inferential")) {
       return(sprintf("descriptive_vs_inferential must be descriptive|inferential, got '%s'",
                      data$descriptive_vs_inferential))
     }
     if (dvi == "inferential") {
-      nbg <- data$n_by_group
-      if (is.null(nbg) || !is.list(nbg) || !length(nbg)) {
-        return("inferential contract must declare n_by_group with positive n per group")
-      }
-      bad <- names(nbg)[vapply(nbg, function(v) {
-        nv <- suppressWarnings(as.numeric(v)); is.na(nv) || nv < 1
-      }, logical(1))]
-      if (length(bad)) {
-        return(sprintf("n_by_group must be >= 1 for: %s", paste(bad, collapse = ", ")))
-      }
+      ## 逐项具名有限正整数验证（原逻辑放行 1.25 / Inf / 缺名 / 重名）
+      nbg_err <- validate_n_by_group(data$n_by_group)
+      if (!is.null(nbg_err)) return(nbg_err)
     }
     return(NULL)
   }
